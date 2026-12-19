@@ -79,6 +79,75 @@ use webrtc::WebRtcSession;
 /// Set before a normal return when the host must come back in the other mode (signed in / out).
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+const DEFAULT_WATCHDOG_TIMEOUT_SECS: u64 = 90;
+
+/// Monotonic heartbeat checked from a dedicated OS thread so a wedged Tokio loop
+/// exits non-zero and lets systemd (`Restart=always`) recover the host.
+struct WatchdogClock {
+    started: std::time::Instant,
+    last_beat_ms: std::sync::atomic::AtomicU64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl WatchdogClock {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            last_beat_ms: std::sync::atomic::AtomicU64::new(0),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn beat(&self) {
+        let elapsed_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_beat_ms.store(elapsed_ms, std::sync::atomic::Ordering::Release);
+        self.armed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn disarm(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::Release);
+    }
+    fn stalled_secs(&self, now: std::time::Instant, limit: std::time::Duration) -> Option<u64> {
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        let now_ms = now.saturating_duration_since(self.started).as_millis().min(u64::MAX as u128) as u64;
+        let last_ms = self.last_beat_ms.load(std::sync::atomic::Ordering::Acquire);
+        let gap_ms = now_ms.saturating_sub(last_ms);
+        (gap_ms >= limit.as_millis() as u64).then_some(gap_ms / 1000)
+    }
+}
+
+fn watchdog_timeout_from_env(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Some(std::time::Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS)),
+        Some("0") => None,
+        Some(raw) => raw.parse::<u64>().ok().filter(|secs| *secs > 0).map(std::time::Duration::from_secs)
+            .or(Some(std::time::Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS))),
+    }
+}
+
+struct WatchdogGuard(Arc<WatchdogClock>);
+impl Drop for WatchdogGuard { fn drop(&mut self) { self.0.disarm(); } }
+
+fn start_watchdog() -> (Arc<WatchdogClock>, WatchdogGuard) {
+    let clock = Arc::new(WatchdogClock::new());
+    let guard = WatchdogGuard(clock.clone());
+    #[cfg(not(test))]
+    if let Some(limit) = watchdog_timeout_from_env(std::env::var("UU_WATCHDOG_TIMEOUT_SECS").ok().as_deref()) {
+        let watcher = clock.clone();
+        let _ = std::thread::Builder::new().name("uu-watchdog".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                if let Some(stalled) = watcher.stalled_secs(std::time::Instant::now(), limit) {
+                    log::error!(
+                        "Main event loop stalled for {}s (limit {}s); exiting so supervisor can restart host",
+                        stalled, limit.as_secs()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        });
+    }
+    (clock, guard)
+}
+
 struct AbortOnDrop(tokio::task::AbortHandle);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
 fn superseded_peer_ids(sessions: &HashMap<String, WebRtcSession>, ice: &str, desktop: bool) -> Vec<String> {
@@ -135,6 +204,22 @@ mod peer_release_tests {
         let mut targets = released_peer_ids(&peers, None);
         targets.sort();
         assert_eq!(targets, ["desktop", "files"]);
+    }
+    #[test]
+    fn watchdog_timeout_parsing_and_stall_detection() {
+        use std::time::Duration;
+        assert_eq!(watchdog_timeout_from_env(None), Some(Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS)));
+        assert_eq!(watchdog_timeout_from_env(Some("0")), None);
+        assert_eq!(watchdog_timeout_from_env(Some("45")), Some(Duration::from_secs(45)));
+        assert_eq!(watchdog_timeout_from_env(Some("bad")), Some(Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS)));
+        let clock = WatchdogClock::new();
+        let limit = Duration::from_secs(30);
+        assert_eq!(clock.stalled_secs(clock.started + Duration::from_secs(60), limit), None);
+        clock.beat();
+        assert_eq!(clock.stalled_secs(clock.started + Duration::from_secs(10), limit), None);
+        assert!(clock.stalled_secs(clock.started + Duration::from_secs(45), limit).is_some_and(|s| s >= 30));
+        clock.disarm();
+        assert_eq!(clock.stalled_secs(clock.started + Duration::from_secs(120), limit), None);
     }
     #[test]
     fn explicit_non_string_ice_ids_never_become_room_wide_releases() {
@@ -818,7 +903,9 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
     // Tool peers ask here to become the desktop (capture_desktop on an existing connection, #99).
     let (desktop_requests, mut desktop_requested) = mpsc::unbounded_channel::<String>();
 
+    let (watchdog, _watchdog_guard) = start_watchdog();
     loop {
+        watchdog.beat();
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -845,6 +932,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
             Err(auth::RoomError::LoginExpired) => {
                 // Like the official client: an expired token needs a new QR login, not retries.
                 log::error!("UU login is invalid or expired; a new QR login is required");
+                watchdog.disarm();
                 let stale = config::read_fresh().ok().flatten().and_then(|f| f.get("token").and_then(|t| t.as_str()).map(str::to_owned));
                 auth = Arc::new(UUAuthClient::new(login::wait_for_credentials(stale).await));
                 wallpaper_task.0.abort();
@@ -858,6 +946,7 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
             }
         };
 
+        watchdog.beat();
         log::info!("Acquired room signaling credentials");
 
         let mut session_kinds = session_hooks::SessionKinds::default();
@@ -898,15 +987,20 @@ async fn serve(mut capture: Arc<ScreenCapture>, input: Arc<InputInjector>, shutd
 
         // Guest display/control commands never use stdout, stderr or logs.
         let mut assist_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut liveness_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            watchdog.beat();
             let event = tokio::select! {
                 biased;
                 _ = shutdown.changed() => Some(SignalingEvent::Stop),
                 command = commands.recv(), if assist.is_some() => Some(SignalingEvent::AssistCommand(command.unwrap_or(assist::Command::Stop))),
                 _ = assist_tick.tick(), if assist.is_some() => Some(SignalingEvent::AssistTick),
+                _ = liveness_tick.tick() => continue,
                 Some(ice) = desktop_requested.recv() => Some(SignalingEvent::DesktopRequested(ice)),
                 event = rx_event.recv() => event,
             };
+            watchdog.beat();
             let Some(evt) = event else { break; };
             match evt {
                 SignalingEvent::Stop | SignalingEvent::AssistCommand(assist::Command::Stop) => {
