@@ -364,9 +364,19 @@ impl PeerActions {
     }
 }
 
-pub(crate) async fn wait_for_session_hooks() {
+const SESSION_HOOKS_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+pub(crate) async fn wait_for_session_hooks_timeout(timeout: std::time::Duration) -> bool {
     let tail = state().lock().unwrap().hooks_tail.clone();
-    session_hooks::wait(tail).await;
+    if tokio::time::timeout(timeout, session_hooks::wait(tail)).await.is_err() {
+        log::warn!("Session hooks did not finish within {}s; continuing shutdown", timeout.as_secs());
+        return false;
+    }
+    true
+}
+
+pub(crate) async fn wait_for_session_hooks() {
+    let _ = wait_for_session_hooks_timeout(SESSION_HOOKS_SHUTDOWN_TIMEOUT).await;
 }
 
 #[cfg(test)]
@@ -557,5 +567,20 @@ mod tests {
     fn args_shape_never_contains_values() {
         let shape = args_shape(br#"{"enable":true,"secret":"abc"}"#);
         assert!(shape.contains("enable") && !shape.contains("abc"));
+    }
+    #[tokio::test]
+    async fn wait_for_session_hooks_timeout_bounds_stuck_hook() {
+        let (done, rx) = tokio::sync::watch::channel(());
+        let previous = {
+            let mut guard = state().lock().unwrap();
+            std::mem::replace(&mut guard.hooks_tail, Some(rx))
+        };
+        let finished = wait_for_session_hooks_timeout(std::time::Duration::from_millis(50)).await;
+        {
+            let mut guard = state().lock().unwrap();
+            guard.hooks_tail = previous;
+        }
+        drop(done);
+        assert!(!finished);
     }
 }

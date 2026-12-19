@@ -176,10 +176,30 @@ impl Drop for DesktopTracker {
     }
 }
 
-pub(crate) async fn wait_for_desktop_trackers() {
+const DESKTOP_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn wait_for_tracking_task(mut task: tokio::task::JoinHandle<()>, timeout: std::time::Duration) -> bool {
+    if tokio::time::timeout(timeout, &mut task).await.is_err() {
+        log::warn!("Desktop session tracker close timed out after {}s; aborting tracker and continuing", timeout.as_secs());
+        task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), task).await;
+        return false;
+    }
+    true
+}
+
+pub(crate) async fn wait_for_desktop_trackers_timeout(timeout: std::time::Duration) -> bool {
     // A signaling branch can be cancelled after it removed a peer from the room map.
     // Wait for the removed peer to enqueue its cleanup before draining the hook queue.
-    let _ = desktop_trackers().subscribe().wait_for(|count| *count == 0).await;
+    if tokio::time::timeout(timeout, desktop_trackers().subscribe().wait_for(|count| *count == 0)).await.is_err() {
+        log::warn!("Desktop session trackers did not drain within {}s; continuing shutdown", timeout.as_secs());
+        return false;
+    }
+    true
+}
+
+pub(crate) async fn wait_for_desktop_trackers() {
+    let _ = wait_for_desktop_trackers_timeout(DESKTOP_END_TIMEOUT).await;
 }
 
 #[cfg(test)]
@@ -198,6 +218,26 @@ async fn shutdown_waits_for_a_removed_desktop_tracker() {
     finish.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), shutdown).await.unwrap();
     crate::session_hooks::wait(Some(accounting.await.unwrap())).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wait_for_tracking_task_aborts_stalled_tracker_on_timeout() {
+    let before = *desktop_trackers().borrow();
+    let tracker = DesktopTracker::new();
+    let task = tokio::spawn(async move {
+        let _tracker = tracker;
+        std::future::pending::<()>().await;
+    });
+    assert!(!wait_for_tracking_task(task, std::time::Duration::from_millis(50)).await);
+    assert_eq!(*desktop_trackers().borrow(), before);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn wait_for_desktop_trackers_timeout_returns_when_tracker_stalls() {
+    let _tracker = DesktopTracker::new();
+    assert!(!wait_for_desktop_trackers_timeout(std::time::Duration::from_millis(50)).await);
 }
 
 fn desktop_connection_ended(state: RTCPeerConnectionState) -> bool {
@@ -2405,7 +2445,9 @@ impl WebRtcSession {
         // PeerConnection::close can time out before its state callback runs.
         self.role.connection.send_replace(RTCPeerConnectionState::Closed);
         let tracking = self.role.tracking.lock().unwrap().take();
-        if let Some(task) = tracking { let _ = task.await; }
+        if let Some(task) = tracking {
+            let _ = wait_for_tracking_task(task, DESKTOP_END_TIMEOUT).await;
+        }
     }
 
     /// A newer desktop took over a promoted tool peer: stop its video, input and session count,
