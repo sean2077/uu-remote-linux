@@ -223,14 +223,18 @@ async fn shutdown_waits_for_a_removed_desktop_tracker() {
 #[cfg(test)]
 #[tokio::test]
 async fn wait_for_tracking_task_aborts_stalled_tracker_on_timeout() {
-    let before = *desktop_trackers().borrow();
-    let tracker = DesktopTracker::new();
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::SeqCst); }
+    }
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = DropFlag(dropped.clone());
     let task = tokio::spawn(async move {
-        let _tracker = tracker;
+        let _guard = guard;
         std::future::pending::<()>().await;
     });
     assert!(!wait_for_tracking_task(task, std::time::Duration::from_millis(50)).await);
-    assert_eq!(*desktop_trackers().borrow(), before);
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[cfg(test)]
