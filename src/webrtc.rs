@@ -736,8 +736,15 @@ impl DesktopStream {
                 loop {
                     let state = updates.borrow_and_update().clone();
                     if state.ready() { break Some(state.screen); }
-                    if !state.waiting { return; }
-                    if crate::video::transport_closed(&streaming_pc) { return; }
+                    if !state.waiting {
+                        log::warn!("Desktop video skipped: portal capture not ready (init_error={})",
+                            state.screen.init_error.as_deref().unwrap_or("none"));
+                        return;
+                    }
+                    if crate::video::transport_closed(&streaming_pc) {
+                        log::info!("Desktop video stopped before encoder start: transport closed");
+                        return;
+                    }
                     tokio::select! {
                         changed = updates.changed() => if changed.is_err() { return; },
                         _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
@@ -748,7 +755,10 @@ impl DesktopStream {
                 (capture_size, capture_display, portal),
                 |screen| ((screen.width, screen.height), screen.display.clone(), screen.portal.clone()));
             if portal.is_some() {
-                let Some(owner) = &owner else { return; };
+                let Some(owner) = &owner else {
+                    log::warn!("Desktop video skipped: missing desktop input owner for portal stream");
+                    return;
+                };
                 owner.with_current(|| crate::wayland::bind_portal_settings(&settings));
             }
             let state_pc = streaming_pc.clone();
@@ -1686,9 +1696,10 @@ impl WebRtcSession {
                                 let message = crate::initialization::encode_capture_change(
                                     sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                                     timestamp, 0, crate::wayland::selected() as i32, "Linux desktop").expect("desktop capture type");
-                                if let Err(error) = channel.send(&bytes::Bytes::from(message)).await {
-                                    log::error!("CONTROL desktop selection failed: {error}");
-                                    return;
+                                match tokio::time::timeout(std::time::Duration::from_secs(5), channel.send(&bytes::Bytes::from(message))).await {
+                                    Ok(Ok(_)) => {},
+                                    Ok(Err(error)) => { log::error!("CONTROL desktop selection failed: {error}"); return; }
+                                    Err(_) => { log::error!("CONTROL desktop selection timed out"); return; }
                                 }
                                 log::info!("CONTROL initialization field 8 sent (desktop selection before capture)");
                             }
@@ -1748,18 +1759,25 @@ impl WebRtcSession {
                                         sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
                                         &init_actions.metrics_payload(desktop_sound, snapshot.permission(true)));
                                     text_out.metrics(message.clone());
-                                    if channel.send(&bytes::Bytes::from(message)).await.is_err() { return; }
+                                    match tokio::time::timeout(std::time::Duration::from_secs(5), channel.send(&bytes::Bytes::from(message))).await {
+                                        Ok(Ok(_)) => {},
+                                        Ok(Err(error)) => { log::warn!("CONTROL pre-ready metrics send failed: {error}"); return; }
+                                        Err(_) => { log::warn!("CONTROL pre-ready metrics send timed out"); return; }
+                                    }
                                     let mut updates = portal.subscribe();
                                     match crate::desktop_session::wait_ready(&mut updates, &channel).await {
                                         Some(screen) => screen,
                                         None => {
+                                            let current = portal.snapshot();
+                                            log::warn!("CONTROL initialization aborted: portal wait_ready ended (channel={:?}, waiting={}, init_error={})",
+                                                channel.ready_state(), current.waiting, current.screen.init_error.as_deref().unwrap_or("none"));
                                             if channel.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
                                                 let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                                                 let message = crate::initialization::envelope(
                                                     sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ts, 13,
                                                     &init_actions.metrics_payload(desktop_sound, crate::system_metrics::Permission::Reject));
                                                 text_out.metrics(message.clone());
-                                                let _ = channel.send(&bytes::Bytes::from(message)).await;
+                                                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), channel.send(&bytes::Bytes::from(message))).await;
                                             }
                                             return;
                                         }
@@ -1808,9 +1826,10 @@ impl WebRtcSession {
                                         Err(e) => { log::error!("CONTROL initialization encode failed: {}", e); return; }
                                     };
                                     if field == 13 { text_out.metrics(message.clone()); }
-                                    if let Err(e) = channel.send(&bytes::Bytes::from(message)).await {
-                                        log::error!("CONTROL initialization field {} failed: {}", field, e);
-                                        return;
+                                    match tokio::time::timeout(std::time::Duration::from_secs(5), channel.send(&bytes::Bytes::from(message))).await {
+                                        Ok(Ok(_)) => {},
+                                        Ok(Err(e)) => { log::error!("CONTROL initialization field {} failed: {}", field, e); return; }
+                                        Err(_) => { log::error!("CONTROL initialization field {} timed out", field); return; }
                                     }
                                     log::info!("CONTROL initialization field {} sent", field);
                                 }

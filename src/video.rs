@@ -1340,10 +1340,22 @@ pub async fn stream_desktop_at(pc: Arc<RTCPeerConnection>, track: Arc<crate::vid
     selection: crate::video_select::Selection, sync_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>, reload_at_session: u64,
     refresh_output: Option<WaylandRefresh>) -> Result<(), String> {
     let _desktop_mode = crate::desktop_mode::StreamGuard::new();
+    let mut connected_since: Option<Instant> = None;
     loop {
-        if transport_closed(&pc) { return Ok(()); }
-        if pc.connection_state() == RTCPeerConnectionState::Connected
-            && pc.sctp().state() == webrtc::sctp_transport::sctp_transport_state::RTCSctpTransportState::Connected { break; }
+        if transport_closed(&pc) {
+            log::info!("Desktop stream ended before encoder start: transport closed");
+            return Ok(());
+        }
+        if pc.connection_state() == RTCPeerConnectionState::Connected {
+            if pc.sctp().state() == webrtc::sctp_transport::sctp_transport_state::RTCSctpTransportState::Connected {
+                break;
+            }
+            let since = *connected_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(3) {
+                log::warn!("Desktop stream proceeding after 3s wait with SCTP state {:?}", pc.sctp().state());
+                break;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Portal power/idle policy belongs to its CONTROL-scoped supervisor,
